@@ -32,51 +32,11 @@ strikes are on a different scale from the interior ones.
 """
 
 import numpy as np
-from scipy.optimize import brentq
 from scipy.special import ndtr
-from scipy.stats import norm
 
 DLV_FLOOR = 0.01  # floor used in the paper (appendix B)
 DLV_CAP = 10.0
 BOUNDARY_STRIKES = (0.0, 3.0)
-
-
-# ---------------------------------------------------------------------------
-# Black-Scholes in spot terms (single options, used for raw market quotes)
-# ---------------------------------------------------------------------------
-
-def bs_price(S, K, T, r, sigma, option_type='call'):
-    """Black-Scholes price of a European call or put on a non-dividend-paying asset."""
-    d1 = (np.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
-    d2 = d1 - sigma * np.sqrt(T)
-    if option_type == 'call':
-        return S * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
-    return K * np.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
-
-
-def implied_volatility(price, S, K, T, r, option_type='call', tol=1e-8, max_iterations=1000):
-    """
-    Implied volatility of a single option by Brent's method.
-
-    Returns ``nan`` when the price is outside the range attainable with a
-    volatility in [0.001, 5], e.g. below intrinsic value.
-    """
-    if not price > 0:
-        return np.nan
-    try:
-        return brentq(lambda sigma: bs_price(S, K, T, r, sigma, option_type) - price,
-                      1e-3, 5.0, xtol=tol, maxiter=max_iterations)
-    except ValueError:
-        return np.nan
-
-
-def implied_vol_surface(option_prices, S, K_grid, T_grid, r, option_types):
-    """Implied volatilities for a ``(n_strikes, n_maturities)`` grid of quotes."""
-    implied_vols = np.empty((len(K_grid), len(T_grid)))
-    for i, K in enumerate(K_grid):
-        for j, T in enumerate(T_grid):
-            implied_vols[i, j] = implied_volatility(option_prices[i, j], S, K, T, r, option_types[i, j])
-    return implied_vols
 
 
 # ---------------------------------------------------------------------------

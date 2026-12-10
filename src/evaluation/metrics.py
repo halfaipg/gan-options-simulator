@@ -19,6 +19,9 @@ import pandas as pd
 from scipy import stats
 
 SCORE_NAMES = ['epdf', 'skew', 'kurtosis', 'acf_x', 'acf_r', 'cross_corr_x', 'cross_corr_r']
+# Not in the paper: its distributional scores only look at levels, so they cannot see
+# whether daily changes have the right tails or whether their size clusters in time.
+EXTRA_SCORE_NAMES = ['skew_r', 'kurtosis_r', 'acf_abs_r']
 
 
 def _as_paths(generated):
@@ -113,9 +116,13 @@ def compute_scores(real, generated, acf_lags=32, acf_return_lags=1):
     The seven benchmark scores of the paper for levels ``x`` (log-DLVs or
     log-implied volatilities) and their first differences ``r`` (log-returns).
 
+    Three further scores, which are not in the paper, look at the daily changes:
+    their skewness and kurtosis, and the ACF of their absolute value over the
+    first 10 lags (clustering of large moves).
+
     Returns
     -------
-    dict with keys ``SCORE_NAMES``
+    dict with keys ``SCORE_NAMES + EXTRA_SCORE_NAMES``
     """
     real = np.asarray(real, dtype=float)
     generated = _as_paths(generated)
@@ -129,6 +136,9 @@ def compute_scores(real, generated, acf_lags=32, acf_return_lags=1):
         'acf_r': acf_score(real_returns, generated_returns, acf_return_lags),
         'cross_corr_x': cross_correlation_score(real, generated),
         'cross_corr_r': cross_correlation_score(real_returns, generated_returns),
+        'skew_r': skew_score(real_returns, generated_returns),
+        'kurtosis_r': kurtosis_score(real_returns, generated_returns),
+        'acf_abs_r': acf_score(np.abs(real_returns), np.abs(generated_returns), min(acf_lags, 10)),
     }
 
 
@@ -177,4 +187,4 @@ def evaluate_model(real, generated, acf_lags=32):
 
 def summarize_scores(scores_by_model):
     """Table of scores with one row per model, in the layout of the paper's results table."""
-    return pd.DataFrame(scores_by_model).T[SCORE_NAMES]
+    return pd.DataFrame(scores_by_model).T[SCORE_NAMES + EXTRA_SCORE_NAMES]

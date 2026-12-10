@@ -1,0 +1,8 @@
+# Tests and linting
+pytest==9.2.0
+pyflakes==4.1.0
+statsmodels==0.15.0  # reference ACF in the tests
+
+# Optional: market data snapshot (src.data.data_loader.fetch_snapshot) and the demo notebook
+yfinance==1.8.0
+jupyter

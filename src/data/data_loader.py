@@ -1,11 +1,11 @@
 """
-Data loading and preprocessing module for option market data.
+Option data: the synthetic history, a loader for histories on file and a
+one-day snapshot of listed quotes.
 """
 
 import numpy as np
-from datetime import datetime, timedelta
 
-from .transformations import implied_vol_surface, implied_vol_to_dlv
+from .transformations import implied_vol_from_call, implied_vol_to_dlv
 
 # Grid used in Wiese et al. (2019): relative strikes and maturities in business days
 PAPER_STRIKES = np.array([0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15])
@@ -31,36 +31,89 @@ def _ar1(innovations, phi, mean=0.0):
     return path
 
 
-def simulate_implied_vols(n_samples, strikes, maturities, base_volatility=0.2, seed=None):
+def _regimes(rng, n_samples, enter=0.006, leave=0.03):
+    """Two-state Markov chain (False = calm, True = stressed), started calm."""
+    stressed = np.zeros(n_samples, dtype=bool)
+    switch = rng.random(n_samples)
+    for i in range(1, n_samples):
+        stressed[i] = switch[i] > leave if stressed[i - 1] else switch[i] < enter
+    return stressed
+
+
+def _linear_factors(rng, n_samples):
+    """Level, skew and term-structure factors with (conditionally) linear-Gaussian dynamics."""
+    stressed = _regimes(rng, n_samples)
+    noise = rng.standard_normal((3, n_samples))
+    level = _ar1(0.035 * np.where(stressed, 2.5, 1.0) * noise[0], 0.97, np.where(stressed, 0.5, -0.1))
+    return level, _ar1(0.02 * noise[1], 0.95), _ar1(0.015 * noise[2], 0.98)
+
+
+def _jump_factors(rng, n_samples):
+    """
+    Level, skew and term-structure factors with the non-linear features of
+    volatility markets that a linear-Gaussian model cannot produce:
+
+    * the level spikes in upward jumps and decays slowly (asymmetric paths,
+      skewed and heavy-tailed daily changes),
+    * its daily changes are Student-t distributed and larger when the level is
+      high (volatility of volatility clusters),
+    * the skew steepens when the level rises, more than it flattens when the
+      level falls (leverage effect),
+    * the term structure inverts in stress.
+    """
+    stressed = _regimes(rng, n_samples, enter=0.004, leave=0.012)
+    target = np.where(stressed, 0.4, -0.1)
+    shocks = rng.standard_t(4, size=n_samples) / np.sqrt(2.0)  # unit variance
+    jumps = (rng.random(n_samples) < 0.012) * rng.exponential(0.15, size=n_samples)
+
+    level = np.empty(n_samples)
+    current = target[0]
+    for i in range(n_samples):
+        excess = current - target[i]
+        vol_of_vol = 0.03 * np.exp(np.clip(1.2 * excess, -0.5, 1.0))
+        current = target[i] + 0.95 * excess + vol_of_vol * shocks[i] + jumps[i]
+        current = min(current, 0.9)
+        level[i] = current
+
+    change = np.diff(level, prepend=level[0])
+    leverage = np.where(change > 0, 0.25, 0.1) * change
+    skew = _ar1(0.015 * rng.standard_normal(n_samples) + leverage, 0.95)
+    term = _ar1(0.012 * rng.standard_normal(n_samples), 0.98) - 0.06 * np.maximum(level - 0.2, 0.0)
+    return level, skew, term
+
+
+def simulate_implied_vols(n_samples, strikes, maturities, base_volatility=0.2, seed=None, dynamics='jump'):
     """
     Simulate a daily time series of implied volatility surfaces.
 
-    A stand-in for historical data with the qualitative features the paper
-    highlights: a persistent, regime-switching level factor (calm / stressed,
-    giving bimodal marginals and volatility clustering), skew and term-structure
-    factors (giving strong but imperfect cross-correlations) and a small amount
-    of idiosyncratic noise.
+    A stand-in for historical data: the log-implied volatilities are driven by
+    a level, a skew and a term-structure factor plus a small amount of
+    idiosyncratic noise, which gives the strong but imperfect cross-correlations
+    and the persistence the paper highlights.
+
+    Parameters
+    ----------
+    dynamics : {'jump', 'linear'}
+        'jump' (default) uses :func:`_jump_factors`: regime switching, jumps,
+        heavy tails, level-dependent volatility of volatility and a leverage
+        effect. 'linear' uses regime-switching AR(1) factors with Gaussian
+        noise, which a VAR reproduces almost perfectly; useful as a sanity check.
 
     Returns
     -------
     ndarray, shape (n_samples, n_strikes, n_maturities)
     """
+    if dynamics not in ('jump', 'linear'):
+        raise ValueError(f"Unknown dynamics '{dynamics}', expected 'jump' or 'linear'")
     rng = np.random.default_rng(seed)
     k = np.asarray(strikes, dtype=float)[:, None]
     tau = np.asarray(maturities, dtype=float)[None, :]
     short = (tau.min() / tau) ** 0.3  # short maturities react more
 
     base = base_volatility * (1.0 - 0.9 * (k - 1.0) * short + 2.0 * (k - 1.0) ** 2)
-
-    stressed = np.zeros(n_samples, dtype=bool)
-    switch = rng.random(n_samples)
-    for i in range(1, n_samples):
-        stressed[i] = switch[i] > 0.97 if stressed[i - 1] else switch[i] < 0.006
-    noise = rng.standard_normal((3, n_samples))
-    level = _ar1(0.035 * np.where(stressed, 2.5, 1.0) * noise[0], 0.97, np.where(stressed, 0.5, -0.1))
-    skew = _ar1(0.02 * noise[1], 0.95)
-    term = _ar1(0.015 * noise[2], 0.98)
-    idiosyncratic = _ar1(0.004 * rng.standard_normal((n_samples,) + base.shape), 0.5)
+    level, skew, term = (_jump_factors if dynamics == 'jump' else _linear_factors)(rng, n_samples)
+    noise_scale = 0.004 * (np.exp(0.5 * level) if dynamics == 'jump' else np.ones(n_samples))
+    idiosyncratic = _ar1(noise_scale[:, None, None] * rng.standard_normal((n_samples,) + base.shape), 0.5)
 
     log_iv = (np.log(base)
               + level[:, None, None] * short
@@ -70,346 +123,128 @@ def simulate_implied_vols(n_samples, strikes, maturities, base_volatility=0.2, s
     return np.exp(log_iv)
 
 
-class OptionDataLoader:
+def load_implied_vol_history(path):
     """
-    Class for loading and preprocessing option market data.
+    Load a history of implied volatility surfaces from an ``.npz`` file with
+
+    * ``implied_vols``: shape (n_days, n_strikes, n_maturities), in decimals,
+    * ``strikes``: relative strikes K / F, increasing,
+    * ``maturities``: maturities in years, increasing.
+
+    Returns
+    -------
+    tuple
+        (implied_vols, strikes, maturities)
     """
-    
-    def __init__(self, symbol, start_date=None, end_date=None):
-        """
-        Initialize the OptionDataLoader.
-        
-        Parameters:
-        -----------
-        symbol : str
-            Symbol of the underlying asset (e.g., '^STOXX50E' for EURO STOXX 50)
-        start_date : str or datetime, optional
-            Start date for historical data (format: 'YYYY-MM-DD')
-        end_date : str or datetime, optional
-            End date for historical data (format: 'YYYY-MM-DD')
-        """
-        self.symbol = symbol
-        self.start_date = start_date or (datetime.now() - timedelta(days=365*5)).strftime('%Y-%m-%d')
-        self.end_date = end_date or datetime.now().strftime('%Y-%m-%d')
-        
-        # Load underlying asset data
-        self.underlying_data = None
-        
-        # Option data containers
-        self.option_chains = {}
-        self.option_prices = None
-        self.implied_vols = None
-        self.dlvs = None
-        
-        # Initialize grid parameters
-        self.K_grid = None
-        self.T_grid = None
-        self.relative_K_grid = None
-    
-    def load_underlying_data(self):
-        """
-        Load historical data for the underlying asset.
-        
-        Returns:
-        --------
-        pandas.DataFrame
-            Historical data for the underlying asset
-        """
-        import yfinance as yf
-        try:
-            data = yf.download(self.symbol, start=self.start_date, end=self.end_date)
-            self.underlying_data = data
-            print(f"Loaded {len(data)} days of data for {self.symbol}")
-            return data
-        except Exception as e:
-            print(f"Error loading data: {e}")
-            return None
-    
-    def fetch_option_chains(self, date=None):
-        """
-        Fetch option chain data for a specific date or the latest available date.
-        
-        Parameters:
-        -----------
-        date : str or datetime, optional
-            Date for which to fetch option data (format: 'YYYY-MM-DD')
-            
-        Returns:
-        --------
-        dict
-            Dictionary of option chains indexed by expiration date
-        """
-        import yfinance as yf
-        ticker = yf.Ticker(self.symbol)
-        
-        # Get expiration dates
-        try:
-            expirations = ticker.options
-            
-            if not expirations:
-                print(f"No options data available for {self.symbol}")
-                return None
-            
-            # Fetch option chain for each expiration
-            chains = {}
-            for exp in expirations:
-                opt = ticker.option_chain(exp)
-                chains[exp] = {
-                    'calls': opt.calls,
-                    'puts': opt.puts
-                }
-            
-            self.option_chains = chains
-            return chains
-        
-        except Exception as e:
-            print(f"Error fetching option chains: {e}")
-            return None
-    
-    def process_option_data(self, risk_free_rate=0.02, price_column='lastPrice'):
-        """
-        Process option chains to create structured option price data.
-        
-        Parameters:
-        -----------
-        risk_free_rate : float
-            Risk-free interest rate to use for calculations
-        price_column : str
-            Column name in the option chain data that contains prices
-            
-        Returns:
-        --------
-        tuple
-            (option_prices, strike_grid, maturity_grid, option_types)
-        """
-        if not self.option_chains:
-            print("No option chains loaded. Call fetch_option_chains() first.")
-            return None
-        
-        if self.underlying_data is None:
-            self.load_underlying_data()
-        
-        # Get current price of underlying
-        current_price = float(np.asarray(self.underlying_data['Close'])[-1].squeeze())
-        
-        # Extract unique strikes and maturities
-        all_strikes = set()
-        all_maturities = set()
-        
-        for exp_date, chain in self.option_chains.items():
-            # Convert expiration date to datetime
-            exp_datetime = datetime.strptime(exp_date, '%Y-%m-%d')
-            
-            # Calculate time to maturity in years
-            days_to_expiry = (exp_datetime - datetime.now()).days
-            T = max(1, days_to_expiry) / 365.0  # Ensure at least 1 day
-            
-            all_maturities.add(T)
-            
-            # Extract strikes from calls
-            for strike in chain['calls']['strike']:
-                all_strikes.add(float(strike))
-        
-        # Create sorted grids
-        K_grid = sorted(list(all_strikes))
-        T_grid = sorted(list(all_maturities))
-        
-        # Initialize option price and option type matrices
-        n_strikes = len(K_grid)
-        n_maturities = len(T_grid)
-        
-        option_prices = np.zeros((n_strikes, n_maturities))
-        option_types = np.full((n_strikes, n_maturities), 'call', dtype=object)
-        
-        # Fill the price matrix
-        for i, K in enumerate(K_grid):
-            for j, T in enumerate(T_grid):
-                # Find the corresponding expiration date
-                for exp_date, chain in self.option_chains.items():
-                    exp_datetime = datetime.strptime(exp_date, '%Y-%m-%d')
-                    days_to_expiry = (exp_datetime - datetime.now()).days
-                    maturity = max(1, days_to_expiry) / 365.0
-                    
-                    if abs(maturity - T) < 1e-6:  # Close enough to be the same maturity
-                        # Find the closest strike in calls
-                        calls_df = chain['calls']
-                        puts_df = chain['puts']
-                        
-                        # Determine whether to use call or put based on moneyness
-                        # (typically use calls for K >= S and puts for K < S)
-                        if K >= current_price:
-                            # Use call option
-                            option_df = calls_df
-                            option_types[i, j] = 'call'
-                        else:
-                            # Use put option
-                            option_df = puts_df
-                            option_types[i, j] = 'put'
-                        
-                        # Find the closest strike
-                        strike_idx = (option_df['strike'] - K).abs().idxmin()
-                        price = option_df.loc[strike_idx, price_column]
-                        
-                        option_prices[i, j] = price
-                        break
-        
-        # Store the results
-        self.option_prices = option_prices
-        self.K_grid = np.array(K_grid)
-        self.T_grid = np.array(T_grid)
-        
-        # Calculate relative strikes (K/S)
-        self.relative_K_grid = np.array([K / current_price for K in K_grid])
-        
-        return option_prices, self.K_grid, self.T_grid, option_types
-    
-    def create_synthetic_data(self, n_samples=2257, n_strikes=8, n_maturities=4,
-                              base_volatility=0.2, seed=None):
-        """
-        Create a synthetic history of option surfaces when market data is not available.
+    with np.load(path) as data:
+        missing = {'implied_vols', 'strikes', 'maturities'} - set(data.files)
+        if missing:
+            raise ValueError(f"{path} is missing the arrays: {', '.join(sorted(missing))}")
+        implied_vols = np.asarray(data['implied_vols'], dtype=float)
+        strikes = np.asarray(data['strikes'], dtype=float)
+        maturities = np.asarray(data['maturities'], dtype=float)
+    if implied_vols.shape[1:] != (len(strikes), len(maturities)):
+        raise ValueError(f"implied_vols has shape {implied_vols.shape}, expected "
+                         f"(n_days, {len(strikes)}, {len(maturities)})")
+    if not np.all(np.isfinite(implied_vols)) or np.any(implied_vols <= 0):
+        raise ValueError("implied_vols must be finite and positive; fill or drop missing quotes first")
+    if np.any(np.diff(strikes) <= 0) or np.any(np.diff(maturities) <= 0) or maturities[0] <= 0:
+        raise ValueError("strikes and maturities must be increasing, and maturities positive")
+    return implied_vols, strikes, maturities
 
-        Returns
-        -------
-        tuple
-            (implied_vols, dlvs, relative_strikes, maturities) where the surfaces
-            have shape (n_samples, n_strikes, n_maturities)
-        """
-        strikes, maturities = default_grid(n_strikes, n_maturities)
-        self.implied_vols = simulate_implied_vols(n_samples, strikes, maturities, base_volatility, seed)
-        self.dlvs = implied_vol_to_dlv(self.implied_vols, strikes, maturities)
-        self.relative_K_grid = strikes
-        self.K_grid = strikes
-        self.T_grid = maturities
-        return self.implied_vols, self.dlvs, strikes, maturities
 
-    def calculate_implied_volatilities(self, risk_free_rate=0.02):
-        """
-        Calculate implied volatilities from option prices.
-        
-        Parameters:
-        -----------
-        risk_free_rate : float
-            Risk-free interest rate to use for calculations
-            
-        Returns:
-        --------
-        ndarray
-            Implied volatility surface
-        """
-        if self.option_prices is None:
-            print("No option prices available. Process option data first.")
-            return None
-        
-        # Get current price of underlying
-        if self.underlying_data is not None:
-            current_price = float(np.asarray(self.underlying_data['Close'])[-1].squeeze())
-        else:
-            current_price = 100.0  # Default for synthetic data
-        
-        # Create option types matrix (assuming calls for K >= S, puts for K < S)
-        option_types = np.full_like(self.option_prices, 'call', dtype=object)
-        for i, K in enumerate(self.K_grid):
-            for j in range(len(self.T_grid)):
-                if K < current_price:
-                    option_types[i, j] = 'put'
-        
-        implied_vols = implied_vol_surface(
-            self.option_prices, current_price, self.K_grid, self.T_grid, risk_free_rate, option_types
-        )
-        
-        self.implied_vols = implied_vols
-        return implied_vols
-    
-    def calculate_dlvs(self, risk_free_rate=0.02, relative_strikes=None):
-        """
-        Calculate discrete local volatilities (DLVs) from the implied volatility snapshot.
+def surface_from_quotes(quotes, strikes=PAPER_STRIKES, maturities=PAPER_MATURITY_DAYS / DAYS_PER_YEAR):
+    """
+    Implied volatility surface on a grid of relative strikes and maturities
+    from one day of listed option quotes.
 
-        Implied volatilities are interpolated in strike onto a common grid of
-        relative strikes K/F, where F is the forward of each maturity, and
-        converted with :func:`implied_vol_to_dlv`.
+    For each expiry the forward and the discount factor are taken from put-call
+    parity (a regression of call minus put on strike around the money), implied
+    volatilities are computed from out-of-the-money quotes and interpolated in
+    strike. Total variance is then interpolated linearly in maturity.
 
-        Parameters:
-        -----------
-        risk_free_rate : float
-            Risk-free interest rate used for the forward
-        relative_strikes : array-like, optional
-            Relative strike grid (defaults to the grid used in the paper)
+    Parameters
+    ----------
+    quotes : dict
+        Maps the time to expiry in years to a tuple ``(strike, call, put)`` of
+        equally long arrays of absolute strikes and prices (nan where there is
+        no quote).
+    strikes : array-like
+        Relative strikes K / F of the output grid.
+    maturities : array-like
+        Maturities in years of the output grid.
 
-        Returns:
-        --------
-        ndarray
-            DLV surface with shape (len(relative_strikes), n_maturities)
-        """
-        if self.implied_vols is None:
-            self.calculate_implied_volatilities(risk_free_rate)
+    Returns
+    -------
+    ndarray, shape (len(strikes), len(maturities))
+    """
+    strikes, maturities = np.asarray(strikes, dtype=float), np.asarray(maturities, dtype=float)
+    expiries, smiles = [], []
+    for expiry in sorted(quotes):
+        strike, call, put = (np.asarray(x, dtype=float) for x in quotes[expiry])
+        both = np.isfinite(call) & np.isfinite(put)
+        if both.sum() < 3:
+            continue
+        atm = strike[both][np.argmin(np.abs(call[both] - put[both]))]
+        near = both & (np.abs(strike / atm - 1.0) <= 0.1)
+        if near.sum() < 3:
+            continue
+        slope, intercept = np.polyfit(strike[near], (call - put)[near], 1)  # C - P = D * (F - K)
+        discount, forward = -slope, -intercept / slope
+        if not (0.5 < discount < 1.5 and forward > 0):
+            continue
 
-        if self.underlying_data is not None:
-            current_price = float(np.asarray(self.underlying_data['Close'])[-1].squeeze())
-        else:
-            current_price = 100.0
+        k = strike / forward
+        normalised = np.where(k >= 1.0, call, put + discount * (forward - strike)) / (discount * forward)
+        time_value = normalised - np.maximum(1.0 - k, 0.0)
+        vols = implied_vol_from_call(normalised, k, expiry)
+        valid = np.isfinite(vols) & (time_value > 0) & (vols > 2e-4) & (vols < 4.9)
+        if valid.sum() < 2 or k[valid].min() > strikes[0] or k[valid].max() < strikes[-1]:
+            continue  # the quotes do not cover the strike grid
+        order = np.argsort(k[valid])
+        expiries.append(expiry)
+        smiles.append(np.interp(strikes, k[valid][order], vols[valid][order]))
 
-        relative_strikes = PAPER_STRIKES if relative_strikes is None else np.asarray(relative_strikes, dtype=float)
-        implied_vols = np.empty((len(relative_strikes), len(self.T_grid)))
-        for j, T in enumerate(self.T_grid):
-            quoted = np.isfinite(self.implied_vols[:, j])
-            if quoted.sum() < 2:
-                raise ValueError(f"not enough valid implied volatilities for maturity {T:.3f}")
-            forward = current_price * np.exp(risk_free_rate * T)
-            implied_vols[:, j] = np.interp(relative_strikes, self.K_grid[quoted] / forward,
-                                           self.implied_vols[quoted, j])
+    expiries, smiles = np.array(expiries), np.array(smiles)
+    if len(expiries) < 2 or expiries[0] > maturities[0] or expiries[-1] < maturities[-1]:
+        raise ValueError("the usable expiries do not cover the maturity grid "
+                         f"(have {np.round(expiries, 3).tolist()} years)")
+    total_variance = smiles ** 2 * expiries[:, None]
+    surface = np.stack([np.interp(maturities, expiries, total_variance[:, i]) for i in range(len(strikes))])
+    return np.sqrt(surface / maturities)
 
-        self.relative_K_grid = relative_strikes
-        self.dlvs = implied_vol_to_dlv(implied_vols, relative_strikes, self.T_grid)
-        return self.dlvs
 
-    def save_data(self, filename):
-        """
-        Save processed data to a file.
-        
-        Parameters:
-        -----------
-        filename : str
-            Filename to save data to
-        """
-        data = {
-            'option_prices': self.option_prices,
-            'implied_vols': self.implied_vols,
-            'dlvs': self.dlvs,
-            'K_grid': self.K_grid,
-            'T_grid': self.T_grid,
-            'relative_K_grid': self.relative_K_grid
-        }
-        
-        np.savez(filename, **data)
-        print(f"Data saved to {filename}")
-    
-    def load_saved_data(self, filename):
-        """
-        Load processed data from a file.
-        
-        Parameters:
-        -----------
-        filename : str
-            Filename to load data from
-            
-        Returns:
-        --------
-        bool
-            True if data was loaded successfully, False otherwise
-        """
-        try:
-            data = np.load(filename)
-            
-            self.option_prices = data['option_prices']
-            self.implied_vols = data['implied_vols']
-            self.dlvs = data['dlvs']
-            self.K_grid = data['K_grid']
-            self.T_grid = data['T_grid']
-            self.relative_K_grid = data['relative_K_grid']
-            
-            print(f"Data loaded from {filename}")
-            return True
-        
-        except Exception as e:
-            print(f"Error loading data: {e}")
-            return False 
+def fetch_snapshot(symbol, strikes=PAPER_STRIKES, maturities=PAPER_MATURITY_DAYS / DAYS_PER_YEAR):
+    """
+    Today's implied volatility and DLV surface for ``symbol`` from the option
+    chain on Yahoo Finance (needs the optional ``yfinance`` package).
+
+    This is one surface, not a history: free sources do not provide the daily
+    history of option prices that training needs. It shows the transformation
+    on market data; use ``--data_file`` to train on a history of your own.
+
+    Returns
+    -------
+    tuple
+        (implied_vols, dlvs, strikes, maturities), surfaces of shape
+        (len(strikes), len(maturities))
+    """
+    import yfinance as yf
+
+    ticker = yf.Ticker(symbol)
+    today = np.datetime64('today')
+    quotes = {}
+    for date in ticker.options:
+        expiry = np.busday_count(today, np.datetime64(date)) / DAYS_PER_YEAR
+        if not 0.5 * maturities[0] <= expiry <= 2.0 * maturities[-1]:
+            continue
+        chain = ticker.option_chain(date)
+        mids = []
+        for side in (chain.calls, chain.puts):
+            quoted = (side['bid'] > 0) & (side['ask'] > 0)
+            mids.append((0.5 * (side['bid'] + side['ask'])).where(quoted).set_axis(side['strike']))
+        call, put = mids[0].align(mids[1])
+        quotes[expiry] = (call.index.to_numpy(), call.to_numpy(), put.to_numpy())
+
+    implied_vols = surface_from_quotes(quotes, strikes, maturities)
+    return implied_vols, implied_vol_to_dlv(implied_vols, strikes, maturities), np.asarray(strikes), np.asarray(maturities)

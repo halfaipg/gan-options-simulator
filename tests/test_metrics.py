@@ -1,7 +1,7 @@
 import numpy as np
 from statsmodels.tsa.stattools import acf as statsmodels_acf
 
-from src.evaluation.metrics import SCORE_NAMES, autocorrelation, compute_scores, epdf_score, evaluate_model
+from src.evaluation.metrics import EXTRA_SCORE_NAMES, SCORE_NAMES, autocorrelation, compute_scores, epdf_score, evaluate_model
 from src.utils.helpers import create_sequences, create_time_windows
 
 
@@ -25,7 +25,7 @@ def test_scores_are_small_for_the_true_process_and_large_otherwise():
     real = ar1_paths(1, 2000, seed=1)[0]
     same = compute_scores(real, ar1_paths(20, 2000, seed=2))
     noise = compute_scores(real, np.random.default_rng(3).standard_normal((20, 2000, 3)))
-    assert set(same) == set(SCORE_NAMES)
+    assert list(same) == SCORE_NAMES + EXTRA_SCORE_NAMES
     for name in ['epdf', 'acf_x', 'acf_r', 'cross_corr_x', 'cross_corr_r']:
         assert same[name] < 0.5 * noise[name], name
 
