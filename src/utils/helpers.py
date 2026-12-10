@@ -2,11 +2,11 @@
 Helper functions for the option market simulator.
 """
 
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-from datetime import datetime, timedelta
 import os
+from datetime import datetime
+
+import matplotlib.pyplot as plt
+import numpy as np
 
 
 def calculate_relative_strike(K, S):
@@ -82,12 +82,10 @@ def calculate_returns(data, n_periods=1, log_returns=True):
     ndarray
         Returns series
     """
+    data = np.asarray(data, dtype=float)
     if log_returns:
-        return np.diff(np.log(data), n=n_periods, axis=0)
-    else:
-        shifted_data = np.roll(data, n_periods, axis=0)
-        shifted_data[:n_periods] = np.nan
-        return (data / shifted_data) - 1
+        return np.log(data[n_periods:]) - np.log(data[:-n_periods])
+    return data[n_periods:] / data[:-n_periods] - 1
 
 
 def create_time_windows(data, window_size, step_size=1):
@@ -108,15 +106,12 @@ def create_time_windows(data, window_size, step_size=1):
     ndarray
         Windowed data with shape (n_windows, window_size, ...)
     """
-    n_samples = len(data)
-    n_windows = max(0, (n_samples - window_size) // step_size + 1)
-    
-    windows = []
-    for i in range(0, n_windows * step_size, step_size):
-        if i + window_size <= n_samples:
-            windows.append(data[i:i+window_size])
-    
-    return np.array(windows)
+    data = np.asarray(data)
+    if len(data) < window_size:
+        return np.empty((0, window_size) + data.shape[1:], dtype=data.dtype)
+    windows = np.lib.stride_tricks.sliding_window_view(data, window_size, axis=0)[::step_size]
+    # sliding_window_view puts the window axis last; move it next to the batch axis
+    return np.ascontiguousarray(np.moveaxis(windows, -1, 1))
 
 
 def create_sequences(data, sequence_length, target_steps=1):
@@ -138,13 +133,8 @@ def create_sequences(data, sequence_length, target_steps=1):
         (X, y) where X has shape (n_sequences, sequence_length, ...)
         and y has shape (n_sequences, target_steps, ...)
     """
-    X, y = [], []
-    
-    for i in range(len(data) - sequence_length - target_steps + 1):
-        X.append(data[i:i+sequence_length])
-        y.append(data[i+sequence_length:i+sequence_length+target_steps])
-    
-    return np.array(X), np.array(y)
+    windows = create_time_windows(data, sequence_length + target_steps)
+    return windows[:, :sequence_length], windows[:, sequence_length:]
 
 
 def normalize_data(data, method='min_max', axis=0):
@@ -244,8 +234,6 @@ def plot_surface(X, Y, Z, title, xlabel, ylabel, zlabel, cmap='viridis'):
     cmap : str
         Colormap name
     """
-    from mpl_toolkits.mplot3d import Axes3D
-    
     fig = plt.figure(figsize=(10, 8))
     ax = fig.add_subplot(111, projection='3d')
     
@@ -271,8 +259,7 @@ def ensure_dir(directory):
     directory : str
         Directory path
     """
-    if not os.path.exists(directory):
-        os.makedirs(directory)
+    os.makedirs(directory, exist_ok=True)
 
 
 def calculate_time_difference(start_time, end_time=None):

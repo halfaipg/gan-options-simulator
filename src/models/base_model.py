@@ -1,362 +1,227 @@
 """
-Base model class for generative models.
+Shared adversarial training logic for the generative models.
 """
 
+import json
 import os
-import numpy as np
-import tensorflow as tf
 from abc import ABC, abstractmethod
 from datetime import datetime
-from ..utils.helpers import ensure_dir, calculate_time_difference
+
+import numpy as np
+import tensorflow as tf
+
+from ..utils.helpers import calculate_time_difference, ensure_dir
 
 
-class BaseModel(ABC):
+class BaseGAN(ABC):
     """
-    Abstract base class for all generative models.
+    Base class for GAN-trained time series generators.
+
+    Subclasses build the two networks and define what the discriminator sees:
+    :meth:`real_samples` and :meth:`fake_samples` both return a tensor of shape
+    (batch, time, output_dim), so the losses and penalties below are shared.
+
+    Parameters
+    ----------
+    name : str
+        Model name, used for logs.
+    output_dim : int
+        Dimension of the generated series (number of DLVs or principal components).
+    noise_dim : int
+        Dimension of the Gaussian noise fed to the generator per time step.
+    loss : {'gan', 'wgan-gp'}
+        'gan' is the objective of Goodfellow et al. (2014) with the
+        non-saturating generator loss; 'wgan-gp' is Gulrajani et al. (2017).
+    gp_weight : float
+        Gradient penalty weight for 'wgan-gp'.
+    r1_gamma : float
+        Weight of the R1 gradient penalty on real samples (Mescheder et al.,
+        2018) for 'gan'; 0 disables it.
+    n_critic : int, optional
+        Discriminator updates per generator update (default 1 for 'gan', 5 for 'wgan-gp').
+    learning_rate : float, optional
+        Adam learning rate (default 2e-4 for 'gan', 1e-4 for 'wgan-gp').
+    log_dir : str, optional
+        Directory for the weights and the training history. Nothing is written if None.
     """
-    
-    def __init__(self, name, input_dim, output_dim, log_dir='logs'):
-        """
-        Initialize BaseModel.
-        
-        Parameters:
-        -----------
-        name : str
-            Name of the model
-        input_dim : int or tuple
-            Dimension of input data (noise + state)
-        output_dim : int or tuple
-            Dimension of output data (DLVs)
-        log_dir : str
-            Directory for saving logs and model checkpoints
-        """
+
+    def __init__(self, name, output_dim, noise_dim, loss='gan', gp_weight=10.0, r1_gamma=0.0,
+                 n_critic=None, learning_rate=None, log_dir=None):
+        if loss not in ('gan', 'wgan-gp'):
+            raise ValueError(f"Unknown loss '{loss}', expected 'gan' or 'wgan-gp'")
         self.name = name
-        self.input_dim = input_dim
         self.output_dim = output_dim
-        
-        # Create log directory
-        self.log_dir = os.path.join(log_dir, self.name, datetime.now().strftime('%Y%m%d-%H%M%S'))
-        ensure_dir(self.log_dir)
-        
-        # Initialize model components
-        self.model = None
-        self.optimizer = None
-        self.loss_fn = None
-        
-        # Training history
-        self.history = {
-            'train_loss': [],
-            'val_loss': [],
-            'metrics': {}
-        }
-        
-        # Create summary writer for TensorBoard
-        self.summary_writer = tf.summary.create_file_writer(self.log_dir)
-    
+        self.noise_dim = noise_dim
+        self.loss = loss
+        self.gp_weight = gp_weight
+        self.r1_gamma = r1_gamma
+        self.n_critic = n_critic or (5 if loss == 'wgan-gp' else 1)
+
+        wasserstein = loss == 'wgan-gp'
+        learning_rate = learning_rate or (1e-4 if wasserstein else 2e-4)
+        beta_1, beta_2 = (0.0, 0.9) if wasserstein else (0.5, 0.999)
+        self.generator_optimizer = tf.keras.optimizers.Adam(learning_rate, beta_1=beta_1, beta_2=beta_2)
+        self.discriminator_optimizer = tf.keras.optimizers.Adam(learning_rate, beta_1=beta_1, beta_2=beta_2)
+
+        self.generator = self.build_generator()
+        self.discriminator = self.build_discriminator()
+
+        self.log_dir = log_dir
+        self.history = {'gen_loss': [], 'disc_loss': [], 'scores': [], 'selected_generator_step': None}
+        self.generator_steps = 0
+        self._discriminator_step = tf.function(self._discriminator_step)
+        self._generator_step = tf.function(self._generator_step)
+
+    # -- to be provided by subclasses ---------------------------------------
+
     @abstractmethod
-    def build_model(self):
-        """
-        Build the model architecture.
-        
-        This method must be implemented by subclasses.
-        
-        Returns:
-        --------
-        Model
-            The constructed model
-        """
-        pass
-    
+    def build_generator(self):
+        """Return the generator network."""
+
     @abstractmethod
-    def train_step(self, batch_data):
-        """
-        Perform a single training step.
-        
-        This method must be implemented by subclasses.
-        
-        Parameters:
-        -----------
-        batch_data : tuple
-            Batch of training data
-            
-        Returns:
-        --------
-        dict
-            Dictionary of loss values for the step
-        """
-        pass
-    
+    def build_discriminator(self):
+        """Return the discriminator, mapping (batch, time, output_dim) to one logit per sample."""
+
     @abstractmethod
-    def generate(self, state, n_samples=1):
-        """
-        Generate samples from the model.
-        
-        This method must be implemented by subclasses.
-        
-        Parameters:
-        -----------
-        state : ndarray
-            Current state for conditional generation
-        n_samples : int
-            Number of samples to generate
-            
-        Returns:
-        --------
-        ndarray
-            Generated samples
-        """
-        pass
-    
-    def compile(self, optimizer, loss_fn, metrics=None):
-        """
-        Compile the model with optimizer and loss function.
-        
-        Parameters:
-        -----------
-        optimizer : Optimizer
-            Optimizer to use for training
-        loss_fn : callable
-            Loss function to minimize
-        metrics : list of callable, optional
-            Metrics to track during training
-            
-        Returns:
-        --------
-        self
-            Returns self for method chaining
-        """
-        self.optimizer = optimizer
-        self.loss_fn = loss_fn
-        self.metrics = metrics or []
-        
-        # Initialize metrics in history
-        for metric in self.metrics:
-            metric_name = metric.__name__ if hasattr(metric, '__name__') else str(metric)
-            self.history['metrics'][metric_name] = []
-        
-        return self
-    
-    def train(self, train_dataset, validation_dataset=None, epochs=100, 
-              verbose=1, callbacks=None, save_freq=10):
+    def real_samples(self, batch):
+        """Discriminator input built from a batch of training data."""
+
+    @abstractmethod
+    def fake_samples(self, batch, training):
+        """Discriminator input built from generator output for the same batch."""
+
+    @abstractmethod
+    def generate_paths(self, n_paths, n_steps, initial_states=None):
+        """Generate ``n_paths`` paths of length ``n_steps``; returns (n_paths, n_steps, output_dim)."""
+
+    # -- losses ---------------------------------------------------------------
+
+    def _gradient_penalty(self, samples, target):
+        """E[(||grad_x D(x)|| - target)^2] over the batch."""
+        with tf.GradientTape() as tape:
+            tape.watch(samples)
+            logits = self.discriminator(samples, training=True)
+        gradients = tape.gradient(logits, samples)
+        norms = tf.sqrt(tf.reduce_sum(tf.square(gradients), axis=[1, 2]) + 1e-12)
+        return tf.reduce_mean(tf.square(norms - target))
+
+    def _discriminator_step(self, batch):
+        real = self.real_samples(batch)
+        fake = self.fake_samples(batch, training=True)
+        with tf.GradientTape() as tape:
+            real_logits = self.discriminator(real, training=True)
+            fake_logits = self.discriminator(fake, training=True)
+            if self.loss == 'wgan-gp':
+                loss = tf.reduce_mean(fake_logits) - tf.reduce_mean(real_logits)
+                epsilon = tf.random.uniform([tf.shape(real)[0], 1, 1])
+                loss += self.gp_weight * self._gradient_penalty(epsilon * real + (1.0 - epsilon) * fake, 1.0)
+            else:
+                loss = (tf.reduce_mean(tf.nn.softplus(-real_logits))
+                        + tf.reduce_mean(tf.nn.softplus(fake_logits)))
+                if self.r1_gamma > 0:
+                    loss += 0.5 * self.r1_gamma * self._gradient_penalty(real, 0.0)
+        variables = self.discriminator.trainable_variables
+        self.discriminator_optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables))
+        return loss
+
+    def _generator_step(self, batch):
+        with tf.GradientTape() as tape:
+            fake_logits = self.discriminator(self.fake_samples(batch, training=True), training=True)
+            if self.loss == 'wgan-gp':
+                loss = -tf.reduce_mean(fake_logits)
+            else:
+                loss = tf.reduce_mean(tf.nn.softplus(-fake_logits))
+        variables = self.generator.trainable_variables
+        self.generator_optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables))
+        return loss
+
+    # -- training -------------------------------------------------------------
+
+    def train(self, dataset, epochs=100, eval_fn=None, eval_every=100, selection_fn=None, verbose=1):
         """
         Train the model.
-        
-        Parameters:
-        -----------
-        train_dataset : tf.data.Dataset
-            Training dataset
-        validation_dataset : tf.data.Dataset, optional
-            Validation dataset
-        epochs : int
-            Number of epochs to train
-        verbose : int
-            Verbosity mode (0: silent, 1: progress bar, 2: one line per epoch)
-        callbacks : list
-            List of callbacks to apply during training
-        save_freq : int
-            Frequency (in epochs) to save model checkpoints
-            
-        Returns:
-        --------
-        dict
-            Training history
-        """
-        # Check if model is compiled
-        is_gan = hasattr(self, 'generator_optimizer') and hasattr(self, 'discriminator_optimizer')
-        if is_gan:
-            if self.generator_optimizer is None or self.discriminator_optimizer is None or self.loss_fn is None:
-                raise ValueError("GAN Model not compiled. Call compile() with generator and discriminator optimizers before training.")
-        elif self.optimizer is None or self.loss_fn is None:  # Fallback for non-GAN models
-            raise ValueError("Model not compiled. Call compile() with optimizer and loss_fn before training.")
-        
-        # Initialize callbacks
-        callbacks = callbacks or []
-        
-        # Track start time
-        start_time = datetime.now()
-        
-        for epoch in range(epochs):
-            print(f"\nEpoch {epoch+1}/{epochs}")
-            
-            # Training loop
-            epoch_losses = []
-            epoch_metrics = {metric.__name__: [] for metric in self.metrics}
-            
-            for batch_data in train_dataset:
-                step_results = self.train_step(batch_data)
-                epoch_losses.append(step_results['loss'])
-                
-                # Update metrics
-                for metric in self.metrics:
-                    metric_name = metric.__name__
-                    if metric_name in step_results:
-                        epoch_metrics[metric_name].append(step_results[metric_name])
-            
-            # Calculate average loss and metrics for the epoch
-            avg_loss = np.mean(epoch_losses)
-            self.history['train_loss'].append(avg_loss)
-            
-            for metric_name, values in epoch_metrics.items():
-                if values:
-                    avg_metric = np.mean(values)
-                    self.history['metrics'][metric_name].append(avg_metric)
-            
-            # Validation loop
-            if validation_dataset is not None:
-                val_losses = []
-                val_metrics = {metric.__name__: [] for metric in self.metrics}
-                
-                for batch_data in validation_dataset:
-                    val_results = self.validate_step(batch_data)
-                    val_losses.append(val_results['loss'])
-                    
-                    # Update metrics
-                    for metric in self.metrics:
-                        metric_name = metric.__name__
-                        if metric_name in val_results:
-                            val_metrics[metric_name].append(val_results[metric_name])
-                
-                # Calculate average validation loss and metrics
-                avg_val_loss = np.mean(val_losses)
-                self.history['val_loss'].append(avg_val_loss)
-                
-                for metric_name, values in val_metrics.items():
-                    if values:
-                        avg_metric = np.mean(values)
-                        self.history['metrics'].setdefault(f'val_{metric_name}', []).append(avg_metric)
-            
-            # Print progress
-            if verbose > 0:
-                progress_str = f"loss: {avg_loss:.4f}"
-                
-                for metric_name, values in self.history['metrics'].items():
-                    if len(values) > 0 and not metric_name.startswith('val_'):
-                        progress_str += f", {metric_name}: {values[-1]:.4f}"
-                
-                if validation_dataset is not None:
-                    progress_str += f", val_loss: {avg_val_loss:.4f}"
-                    
-                    for metric_name, values in self.history['metrics'].items():
-                        if len(values) > 0 and metric_name.startswith('val_'):
-                            progress_str += f", {metric_name}: {values[-1]:.4f}"
-                
-                # Calculate elapsed time and ETA
-                elapsed_time = calculate_time_difference(start_time)
-                progress = (epoch + 1) / epochs
-                eta = calculate_time_difference(start_time, 
-                        datetime.now() + (datetime.now() - start_time) * (1 / progress - 1))
-                
-                progress_str += f" - {elapsed_time} - ETA: {eta}"
-                print(progress_str)
-            
-            # Write summaries for TensorBoard
-            with self.summary_writer.as_default():
-                tf.summary.scalar('loss', avg_loss, step=epoch)
-                
-                for metric_name, values in self.history['metrics'].items():
-                    if len(values) > 0:
-                        tf.summary.scalar(metric_name, values[-1], step=epoch)
-            
-            # Save model checkpoint periodically
-            if save_freq > 0 and (epoch + 1) % save_freq == 0:
-                self.save_weights(os.path.join(self.log_dir, f'model_epoch_{epoch+1}.weights.h5'))
-            
-            # Execute callbacks
-            for callback in callbacks:
-                callback.on_epoch_end(epoch, self.history)
-        
-        # Save final model weights
-        self.save_weights(os.path.join(self.log_dir, 'final_model.weights.h5'))
-        # self.save(os.path.join(self.log_dir, 'final_model')) # Original call causing error
 
-        # Calculate total training time
-        end_time = datetime.now()
-        
-        return self.history
-    
-    def validate_step(self, batch_data):
-        """
-        Perform a single validation step.
-        
-        Parameters:
-        -----------
-        batch_data : tuple
-            Batch of validation data
-            
-        Returns:
-        --------
+        Parameters
+        ----------
+        dataset : tf.data.Dataset
+            Batches of training data in the format expected by the subclass.
+        epochs : int
+            Number of passes over the dataset.
+        eval_fn : callable, optional
+            ``eval_fn(model) -> dict`` of scores, called every ``eval_every``
+            generator updates (the paper evaluates every 100).
+        eval_every : int
+            Number of generator updates between evaluations.
+        selection_fn : callable, optional
+            ``selection_fn(scores) -> float``, lower is better. If given, the
+            generator weights with the best value over all evaluations are
+            restored at the end of training. GAN training does not converge
+            monotonically, and the paper likewise reports the best-scoring
+            parameters.
+        verbose : int
+            0 is silent, 1 prints one line per epoch and per evaluation.
+
+        Returns
+        -------
         dict
-            Dictionary of loss values for the step
+            History with per-epoch mean losses and the evaluation scores.
         """
-        # Default implementation - can be overridden by subclasses
-        # By default, we reuse the training step logic but without gradient updates
-        # This method should be customized in subclasses if needed
-        inputs, targets = batch_data
-        
-        # Generate predictions
-        predictions = self.model(inputs, training=False)
-        
-        # Compute loss
-        loss = self.loss_fn(targets, predictions)
-        
-        # Compute metrics
-        results = {'loss': loss.numpy()}
-        
-        for metric in self.metrics:
-            metric_name = metric.__name__
-            results[metric_name] = metric(targets, predictions).numpy()
-        
-        return results
-    
-    def save(self, filepath):
-        """
-        Save the entire model.
-        
-        Parameters:
-        -----------
-        filepath : str
-            Path to save the model
-        """
-        if self.model is not None:
-            self.model.save(filepath)
-            print(f"Model saved to {filepath}")
-    
-    def save_weights(self, filepath):
-        """
-        Save the model weights.
-        
-        Parameters:
-        -----------
-        filepath : str
-            Path to save the weights
-        """
-        if self.model is not None:
-            self.model.save_weights(filepath)
-    
-    def load_weights(self, filepath):
-        """
-        Load model weights from a file.
-        
-        Parameters:
-        -----------
-        filepath : str
-            Path to load the weights from
-            
-        Returns:
-        --------
-        self
-            Returns self for method chaining
-        """
-        if self.model is None:
-            self.build_model()
-        
-        self.model.load_weights(filepath)
-        print(f"Weights loaded from {filepath}")
+        start_time = datetime.now()
+        step = 0
+        best_value, best_weights, best_step = np.inf, None, None
+        for epoch in range(epochs):
+            disc_losses, gen_losses = [], []
+            for batch in dataset:
+                disc_losses.append(self._discriminator_step(batch))
+                step += 1
+                if step % self.n_critic:
+                    continue
+                gen_losses.append(self._generator_step(batch))
+                self.generator_steps += 1
+                if eval_fn is not None and self.generator_steps % eval_every == 0:
+                    scores = eval_fn(self)
+                    self.history['scores'].append({'generator_step': self.generator_steps, **scores})
+                    if selection_fn is not None and selection_fn(scores) < best_value:
+                        best_value, best_step = selection_fn(scores), self.generator_steps
+                        best_weights = self.generator.get_weights()
+                    if verbose:
+                        print(f"  step {self.generator_steps}: "
+                              + ", ".join(f"{k}={v:.3f}" for k, v in scores.items()))
+
+            disc_loss = float(np.mean(disc_losses))
+            gen_loss = float(np.mean(gen_losses)) if gen_losses else float('nan')
+            self.history['disc_loss'].append(disc_loss)
+            self.history['gen_loss'].append(gen_loss)
+            if verbose:
+                print(f"[{self.name}] epoch {epoch + 1}/{epochs} - disc_loss: {disc_loss:.4f}, "
+                      f"gen_loss: {gen_loss:.4f} - {calculate_time_difference(start_time)}")
+
+        if best_weights is not None:
+            self.generator.set_weights(best_weights)
+            self.history['selected_generator_step'] = best_step
+            if verbose:
+                print(f"[{self.name}] restored the generator from step {best_step} (selection score {best_value:.3f})")
+        if self.log_dir is not None:
+            self.save_weights(self.log_dir)
+            with open(os.path.join(self.log_dir, 'history.json'), 'w') as f:
+                json.dump(self.history, f, indent=2)
+        return self.history
+
+    # -- persistence ----------------------------------------------------------
+
+    def save_weights(self, directory):
+        """Save generator and discriminator weights to ``directory``."""
+        ensure_dir(directory)
+        self.generator.save_weights(os.path.join(directory, 'generator.weights.h5'))
+        self.discriminator.save_weights(os.path.join(directory, 'discriminator.weights.h5'))
+
+    def load_weights(self, directory):
+        """Load weights saved by :meth:`save_weights`."""
+        self.generator.load_weights(os.path.join(directory, 'generator.weights.h5'))
+        self.discriminator.load_weights(os.path.join(directory, 'discriminator.weights.h5'))
         return self
-    
+
     def summary(self):
-        """
-        Print a summary of the model.
-        """
-        if self.model is not None:
-            self.model.summary() 
+        """Print a summary of both networks."""
+        self.generator.summary()
+        self.discriminator.summary()

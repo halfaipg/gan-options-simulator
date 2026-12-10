@@ -1,122 +1,106 @@
-# Realistic Equity Option Market Simulation using GANs (Replication of arXiv:1911.01700)
+# Equity Option Market Simulation using GANs (after arXiv:1911.01700)
 
 This project provides a framework for generating realistic synthetic equity option market data using Generative Adversarial Networks (GANs). It is an implementation based on the methodologies presented in the paper "Deep Hedging: Learning to Simulate Equity Option Markets" by Wiese et al. (2019) [[arXiv:1911.01700]](https://arxiv.org/abs/1911.01700).
 
 Financial modeling and the backtesting of trading strategies often require large datasets that capture complex market dynamics. Real-world data can be limited or costly. This framework aims to address this by providing tools to simulate option market behavior, specifically focusing on the generation of realistic Discrete Local Volatility (DLV) surfaces over time.
 
-## Features
+## What is implemented
 
-*   **GAN-based Simulation:** Leverages Generative Adversarial Networks to learn the complex dynamics of multivariate financial time series (option surfaces).
-*   **Paper Replication:** Implements key components described in Wiese et al. (2019):
-    *   **LSTM-GAN:** A recurrent architecture for sequence generation.
-    *   **TCN-GAN:** A temporal convolutional network architecture for sequence generation.
-    *   **PCA Compression:** Uses Principal Component Analysis (PCA) to reduce the dimensionality of high-dimensional option surface data (DLVs) before feeding it to the GANs.
-*   **Modular Design:** Code is organized into distinct modules for:
-    *   Data Loading & Preprocessing (`src/data`)
-    *   Generative Models (GANs) (`src/models`)
-    *   Evaluation Metrics & Visualization (`src/evaluation`)
-    *   Utility Functions (`src/utils`)
-*   **Synthetic Data Generation:** Includes functionality to create an initial synthetic dataset for demonstration and testing purposes.
-*   **Evaluation Framework:** Provides tools to quantitatively and qualitatively assess the realism of the generated data compared to the source data (using metrics like ACF, distribution comparison, etc.).
-*   **Extensibility:** Designed with the potential to incorporate new generative models, different data sources (e.g., real market data), other asset classes (e.g., futures), or custom evaluation metrics.
+| Paper (Wiese et al., 2019) | Here |
+|---|---|
+| Option prices are transformed to discrete local volatilities (DLVs), for which no-arbitrage is positivity | `src/data/transformations.py`: exact, vectorised price / implied vol <-> DLV maps (Buehler & Ryskin's implicit finite-difference construction). Any positive DLV grid maps back to an arbitrage-free call surface. |
+| Models work on log-DLVs, optionally compressed with PCA (5 components) | `FeatureTransform` in `src/data/dimension_reduction.py`; `--n_components 5` (default) or `--n_components 0` for the explicit model |
+| Conditional generator `X[t+1] = g(Z[t+1], S[t])`, discriminator on `[S[t], X[t+1]]` | `src/models/lstm_gan.py` (LSTM over the last L observations) |
+| GAN and WGAN-GP objectives, gradient penalties | `--loss gan` (with R1 penalty, `--r1_gamma`) or `--loss wgan-gp` |
+| Unconditional TCN benchmark `X[t+1] = g(Z[t+1], ..., Z[t+1-L])`, receptive field 256 | `src/models/tcn_gan.py` |
+| VAR(2) benchmark | `src/models/var.py` |
+| Seven benchmark scores, on 40 generated paths of the length of the history, computed every 100 generator updates; best parameters reported | `src/evaluation/metrics.py`; the generator with the best training-time score is kept |
+| Scores reported on implied volatilities | Final scores and plots for both log-DLVs and log-implied volatilities |
+
+### Where this differs from the paper
+
+*   **Data.** The paper uses EURO STOXX 50 option prices (2011-2019), which are not freely available. The pipeline trains on a synthetic implied volatility history (`simulate_implied_vols`: regime-switching level, skew and term-structure factors) converted to DLVs. Results are therefore not comparable with the paper's tables. `OptionDataLoader` can fetch a current option chain from Yahoo Finance and convert it to a DLV surface, but that is a single day, not a history, and that path is not covered by tests.
+*   **Multi-step discriminator (default).** With the paper's one-step objective the generator matched one-step transitions but its long recursive paths drifted out of the historical range on the synthetic data. By default the generator is rolled forward `--rollout_steps 20` steps from a historical state and the discriminator judges the whole window. `--rollout_steps 1` is the paper's objective.
+*   **Unspecified details.** The paper gives no architectures or hyperparameters. Layer sizes, noise dimension, state length, optimiser settings, the standardisation of the inputs, the parameterisation of the generator output as an increment, and the way the seven scores are combined for model selection are choices made here. The aggregation of the scores over the series (mean over series, Frobenius norm for correlation matrices) is also an interpretation; see the docstrings in `metrics.py`.
+*   **DLV boundaries.** The transform needs a strike on each side of the grid where the price is known. They are placed at 0 and 3 (relative), where "intrinsic value" and "zero" hold essentially exactly, so every arbitrage-free surface maps to finite DLVs. The DLVs at the two edge strikes are consequently on a different scale from the interior ones.
+*   **Not implemented.** The qMLE-trained models and spectral normalisation.
+
+### Known limitations
+
+*   On the synthetic data the compressed LSTM-GAN (5 components) gets close to, but does not reach, the scores of samples from the true process, and the VAR benchmark matches it or beats it (the synthetic data is close to linear-Gaussian, which favours VAR).
+*   The TCN-GAN matches the marginal distributions but not the dependence of daily changes (high `acf_r`), so its paths look noisy. The paper reports the same for its TCN benchmark.
+*   The explicit model on all 32 log-DLVs (`--n_components 0`), the best model in the paper, did not train to a usable state with these settings: generated paths drift apart. Quality degrades as the dimension grows (10 components are already clearly worse than 5).
 
 ## Installation
 
-A Conda environment is recommended for managing dependencies.
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-1.  **Clone the repository:**
-    ```bash
-    git clone <repository-url>
-    cd <repository-directory>
-    ```
-
-2.  **Create and activate Conda environment:**
-    ```bash
-    conda create -n gansynth python=3.11 # Or your preferred Python 3.x version
-    conda activate gansynth
-    ```
-
-3.  **Install dependencies:**
-    *   Install core dependencies:
-        ```bash
-        pip install -r requirements.txt
-        ```
-    *   **TensorFlow Note:** Ensure you have a compatible version of TensorFlow installed for your system (CPU/GPU). The `requirements.txt` specifies `tensorflow>=2.4.0`. Installation might vary based on your OS and hardware (especially on M1/M2 Macs). You might have installed this separately in your conda environment already.
-    *   **Other Dependencies:** The `requirements.txt` should cover other necessary packages like `numpy`, `pandas`, `scikit-learn`, `matplotlib`, `seaborn`, `statsmodels`. If you encounter `ModuleNotFoundError` during runtime, install the missing package using pip or conda.
+Tested with Python 3.11 and TensorFlow 2.22 (Keras 3).
 
 ## Usage
 
-The main script to run the simulation pipeline is `run.py`.
+```bash
+python run.py                      # VAR, LSTM-GAN and TCN-GAN with the defaults
+python run.py --train_lstm --epochs 50
+python run.py --train_lstm --loss wgan-gp
+python run.py --help
+```
 
-1.  **Activate your environment:**
-    ```bash
-    conda activate gansynth
-    ```
+Main options:
 
-2.  **Run the simulation:**
-    ```bash
-    python run.py [options]
-    ```
+*   `--train_lstm`, `--train_tcn`, `--train_var`: models to train (all three if none is given).
+*   `--n_components INT`: PCA components (default 5); 0 for the explicit model.
+*   `--sequence_length INT`: past steps L in the LSTM-GAN state (default 10).
+*   `--rollout_steps INT`: generated steps judged by the LSTM-GAN discriminator (default 20; 1 = paper).
+*   `--tcn_receptive_field INT`: receptive field of the TCN (default 256).
+*   `--loss {gan,wgan-gp}`, `--r1_gamma FLOAT`: adversarial objective and R1 penalty weight.
+*   `--epochs INT` (default 100), `--batch_size INT` (default 64), `--train_ratio FLOAT` (default 0.85, random split of windows as in the paper).
+*   `--eval_every INT`: generator updates between score evaluations (default 100; 0 disables evaluation and model selection).
+*   `--n_paths INT`, `--generate_length INT`: number and length of generated paths for the scores (default 40 paths of the length of the history).
+*   `--n_samples`, `--n_strikes`, `--n_maturities`, `--base_volatility`: synthetic data (defaults: 2257 days on the paper's 8 x 4 grid).
 
-    **Example:** Train both LSTM-GAN and TCN-GAN for 50 epochs using the generated synthetic data:
-    ```bash
-    python run.py --train_lstm --train_tcn --epochs 50
-    ```
+Outputs:
 
-    **Key Command-Line Arguments:**
-    *   `--train_lstm`: Train the LSTM-GAN model.
-    *   `--train_tcn`: Train the TCN-GAN model.
-    *   `--epochs INT`: Number of training epochs (default: 10).
-    *   `--n_samples INT`: Number of time samples for the synthetic dataset (default: 1000).
-    *   `--n_strikes INT`: Number of option strikes (default: 8).
-    *   `--n_maturities INT`: Number of option maturities (default: 4).
-    *   `--n_components INT`: Number of PCA components for dimension reduction (default: 5).
-    *   `--sequence_length INT`: Input sequence length for models (default: 10).
-    *   `--noise_dim INT`: Dimension of the noise vector for GAN generators (default: 32).
-    *   `--generate_length INT`: Length of the sequence to generate during evaluation (default: 100).
-    *   `--log_dir PATH`: Directory to save logs and model weights (default: 'logs').
-    *   `--plots_dir PATH`: Directory to save evaluation plots and metrics (default: 'plots').
-    *   `--seed INT`: Random seed for reproducibility (default: 42).
+*   `logs/<timestamp>/<model>/`: generator and discriminator weights (`*.weights.h5`) and `history.json` with losses and training-time scores.
+*   `plots/<timestamp>/model_comparison.csv`: the seven scores per model, for log-DLVs and log-implied volatilities.
+*   `plots/<timestamp>/<model>_paths.npz`: the generated log-DLV paths, shape (paths, steps, strikes x maturities).
+*   `plots/<timestamp>/<model>_<series>_*.png`: paths, densities, kurtosis, ACF and cross-correlations, historical against generated.
 
-    Use `python run.py --help` to see all available options.
+A full default run (all three models, 100 epochs) takes about 13 minutes on a 16-core laptop CPU; the LSTM-GAN alone about 5.
 
-3.  **Outputs:**
-    *   **Logs & Models:** Training logs and saved model weights (`.weights.h5` files) are stored in timestamped subdirectories within the specified `--log_dir` (e.g., `logs/20231027-120000/LSTM-GAN/`).
-    *   **Evaluation Results:** Comparison metrics (`model_comparison.csv`) and visualization plots (`.png` files comparing statistical properties) are saved in a timestamped subdirectory within the specified `--plots_dir` (e.g., `plots/20231027-120000/`).
-
-4.  **Demo Notebook:**
-    *   Explore the framework interactively using the Jupyter notebook: `notebooks/demo.ipynb`.
+Tests: `python -m pytest`.
 
 ## Project Structure
 
 ```
 .
-├── logs/                  # Stores training logs and model weights
-├── notebooks/
-│   └── demo.ipynb         # Interactive demo notebook
-├── plots/                 # Stores evaluation results (metrics, plots)
-├── src/                   # Source code
-│   ├── data/              # Data loading, transformation, PCA
-│   ├── evaluation/        # Evaluation metrics and visualization
-│   ├── models/            # GAN model implementations (Base, LSTM, TCN)
+├── latex_paper/           # LaTeX source of the paper
+├── src/
+│   ├── data/              # DLV transforms, synthetic data, market data loader, PCA
+│   ├── evaluation/        # Benchmark scores and plots
+│   ├── models/            # Shared GAN training (base_model), LSTM-GAN, TCN-GAN, VAR
 │   ├── utils/             # Helper functions
-│   ├── __init__.py
-│   └── main.py            # Main simulation pipeline logic
-├── README.md              # This file
-├── requirements.txt       # Python dependencies
-└── run.py                 # Script to execute the main pipeline
+│   └── main.py            # Pipeline
+├── tests/
+├── requirements.txt
+└── run.py                 # Command-line entry point
 ```
 
-## Evaluation
+## Scores
 
-The framework evaluates the quality of the generated time series by comparing their statistical properties to the original data. This includes:
+All scores compare the historical series with generated paths; lower is better.
 
-*   Visual comparison of time series paths.
-*   Distribution analysis (histograms, Q-Q plots).
-*   Autocorrelation Function (ACF) comparison.
-*   Other relevant financial time series metrics (defined in `src/evaluation/metrics.py`).
+*   `epdf`: absolute difference of the empirical densities on historical quantile bins.
+*   `skew`, `kurtosis`: difference in skewness and kurtosis.
+*   `acf_x`: difference of the autocorrelation function of the levels over the first 32 lags.
+*   `acf_r`: the same for daily changes, first lag.
+*   `cross_corr_x`, `cross_corr_r`: difference of the cross-correlation matrices of levels and of daily changes.
 
-Results are saved in the `--plots_dir` for each run, allowing comparison between different models (LSTM vs. TCN) and configurations.
+Because there is only one historical path, even a perfect generator does not score zero. On the default synthetic data, samples from the true process score roughly epdf 0.2, skew 0.1, kurtosis 0.35, acf_x 0.3, acf_r 0.02 on log-DLVs.
 
 ## Contributing
 
@@ -124,7 +108,7 @@ Contributions are welcome! Please feel free to submit pull requests or open issu
 
 ## License
 
-[Specify License Here - e.g., MIT License]
+MIT License, see [LICENSE](LICENSE).
 
 ## Citation
 

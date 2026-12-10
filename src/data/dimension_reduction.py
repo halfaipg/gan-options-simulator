@@ -81,7 +81,6 @@ class DLVDimensionReducer:
             raise ValueError("The PCA model must be fitted before transformation")
         
         # Reshape if necessary
-        original_shape = log_dlvs.shape
         if log_dlvs.ndim > 2:
             n_samples = log_dlvs.shape[0]
             log_dlvs_reshaped = log_dlvs.reshape(n_samples, -1)
@@ -319,4 +318,50 @@ class DLVDimensionReducer:
         
         except Exception as e:
             print(f"Error loading PCA model: {e}")
-            return self 
+            return self
+
+
+class FeatureTransform:
+    """
+    Map between log-DLV surfaces and the series the networks are trained on.
+
+    With ``n_components`` set this is the compressed model of the paper,
+    ``P = W X`` and ``X = W^+ P`` with W from PCA; with ``n_components=None``
+    it is the explicit model on all log-DLVs. In both cases each series is
+    standardised to zero mean and unit variance, which the paper does not
+    discuss but the networks need.
+    """
+
+    def __init__(self, n_components=None):
+        self.n_components = n_components
+        self.reducer = DLVDimensionReducer(n_components) if n_components else None
+        self.mean = None
+        self.std = None
+
+    def fit(self, log_dlvs):
+        """Fit on log-DLVs of shape (n_samples, n_features)."""
+        features = self.reducer.fit_transform(log_dlvs) if self.reducer else np.asarray(log_dlvs, dtype=float)
+        self.mean = features.mean(axis=0)
+        self.std = features.std(axis=0) + 1e-8
+        return self
+
+    def encode(self, log_dlvs):
+        """Log-DLVs (..., n_features) -> standardised model features (..., feature_dim)."""
+        log_dlvs = np.asarray(log_dlvs, dtype=float)
+        features = log_dlvs
+        if self.reducer:
+            features = self.reducer.transform(log_dlvs.reshape(-1, log_dlvs.shape[-1]))
+            features = features.reshape(log_dlvs.shape[:-1] + (-1,))
+        return (features - self.mean) / self.std
+
+    def decode(self, features):
+        """Model features (..., feature_dim) -> log-DLVs (..., n_features)."""
+        features = np.asarray(features, dtype=float) * self.std + self.mean
+        if not self.reducer:
+            return features
+        log_dlvs = self.reducer.inverse_transform(features.reshape(-1, features.shape[-1]))
+        return log_dlvs.reshape(features.shape[:-1] + (-1,))
+
+    @property
+    def feature_dim(self):
+        return len(self.mean)
