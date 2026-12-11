@@ -10,6 +10,8 @@ import re
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 
+os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')  # hide TensorFlow's info and warning logs
+
 import numpy as np
 import pandas as pd
 import tensorflow as tf
@@ -136,7 +138,7 @@ def parse_args(argv=None):
                           help="Spectral normalisation of the discriminator, or of both networks")
     training.add_argument("--learning_rate", type=float, default=None,
                           help="Adam learning rate of the GANs (default 2e-4 for gan, 1e-4 for wgan-gp)")
-    training.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
+    training.add_argument("--epochs", type=int, default=500, help="Number of training epochs")
     training.add_argument("--batch_size", type=int, default=64, help="Batch size")
     training.add_argument("--train_ratio", type=float, default=0.85, help="Share of windows used for training")
     training.add_argument("--eval_every", type=int, default=100,
