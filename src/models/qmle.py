@@ -9,6 +9,9 @@ observations. Training minimises the negative log-likelihood with early
 stopping on the validation set.
 """
 
+import json
+import os
+
 import numpy as np
 import tensorflow as tf
 from tensorflow.keras import layers, models
@@ -37,6 +40,8 @@ class QMLEModel:
         self.name = 'qMLE'
         self.output_dim = output_dim
         self.state_length = state_length
+        self.units = units
+        self.learning_rate = learning_rate
         self.increment_std = (np.ones(output_dim, dtype=np.float32) if increment_std is None
                               else np.asarray(increment_std, dtype=np.float32))
         self.optimizer = tf.keras.optimizers.Adam(learning_rate)
@@ -93,6 +98,25 @@ class QMLEModel:
             print(f"[{self.name}] stopped after {epoch} epochs, best validation NLL {best_value:.4f} "
                   f"at epoch {best_epoch}")
         return self
+
+    def save(self, directory):
+        """Save the configuration and the weights, so that :meth:`load` can rebuild the model."""
+        os.makedirs(directory, exist_ok=True)
+        self.network.save_weights(os.path.join(directory, 'network.weights.h5'))
+        config = dict(output_dim=self.output_dim, state_length=self.state_length, units=self.units,
+                      increment_std=self.increment_std.tolist(), learning_rate=self.learning_rate)
+        with open(os.path.join(directory, 'config.json'), 'w') as f:
+            json.dump(config, f, indent=2)
+        with open(os.path.join(directory, 'history.json'), 'w') as f:
+            json.dump(self.history, f, indent=2)
+
+    @classmethod
+    def load(cls, directory):
+        """Rebuild a model saved with :meth:`save`."""
+        with open(os.path.join(directory, 'config.json')) as f:
+            model = cls(**json.load(f))
+        model.network.load_weights(os.path.join(directory, 'network.weights.h5'))
+        return model
 
     def _rollout(self, state, n_steps):
         outputs = tf.TensorArray(tf.float32, size=n_steps)

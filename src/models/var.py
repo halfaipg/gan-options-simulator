@@ -4,6 +4,8 @@ Vector autoregression VAR(p): the classical benchmark of Wiese et al. (2019).
     X[t+1] = A_1 X[t] + ... + A_p X[t-p+1] + b + Z[t+1],   Z ~ N(0, Sigma)
 """
 
+import os
+
 import numpy as np
 
 
@@ -34,6 +36,20 @@ class VARModel:
         covariance = residuals.T @ residuals / max(1, len(design) - design.shape[1])
         self.noise_cholesky = np.linalg.cholesky(covariance + 1e-12 * np.eye(covariance.shape[0]))
         return self
+
+    def save(self, directory):
+        """Save the fitted parameters, so that :meth:`load` can rebuild the model."""
+        os.makedirs(directory, exist_ok=True)
+        np.savez(os.path.join(directory, 'var.npz'), order=self.order, coefficients=self.coefficients,
+                 noise_cholesky=self.noise_cholesky)
+
+    @classmethod
+    def load(cls, directory, seed=None):
+        """Rebuild a model saved with :meth:`save`."""
+        with np.load(os.path.join(directory, 'var.npz')) as data:
+            model = cls(order=int(data['order']), seed=seed)
+            model.coefficients, model.noise_cholesky = data['coefficients'], data['noise_cholesky']
+        return model
 
     def generate_paths(self, n_paths, n_steps, initial_states=None):
         """

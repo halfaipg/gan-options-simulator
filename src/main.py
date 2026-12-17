@@ -25,6 +25,7 @@ from src.models.lstm_gan import LSTMGAN
 from src.models.qmle import QMLEModel
 from src.models.tcn_gan import TCNGAN
 from src.models.var import VARModel
+from src.simulator import MarketSimulator
 from src.utils.helpers import create_time_windows, ensure_dir
 
 
@@ -83,13 +84,7 @@ def generate_log_dlvs(model, transform, features, n_paths, n_steps, rng):
     -------
     ndarray, shape (n_paths, n_steps, n_dlvs)
     """
-    initial_states = None
-    state_length = getattr(model, 'state_length', 0)
-    if state_length:
-        starts = rng.integers(0, len(features) - state_length + 1, size=n_paths)
-        initial_states = np.stack([features[s:s + state_length] for s in starts])
-    log_dlvs = transform.decode(model.generate_paths(n_paths, n_steps, initial_states))
-    return np.clip(log_dlvs, np.log(DLV_FLOOR), np.log(DLV_CAP))
+    return MarketSimulator(model, transform, [], [], features).sample_log_dlvs(n_paths, n_steps, rng)
 
 
 def log_implied_vols(log_dlvs, strikes, maturities):
@@ -138,6 +133,10 @@ def parse_args(argv=None):
                           help="Spectral normalisation of the discriminator, or of both networks")
     training.add_argument("--learning_rate", type=float, default=None,
                           help="Adam learning rate of the GANs (default 2e-4 for gan, 1e-4 for wgan-gp)")
+    training.add_argument("--ema_decay", type=float, default=0.0,
+                          help="Decay of the moving average of the generator weights (0 to disable)")
+    training.add_argument("--noise_df", type=float, default=None,
+                          help="Degrees of freedom of Student-t generator noise (Gaussian if not given)")
     training.add_argument("--epochs", type=int, default=500, help="Number of training epochs")
     training.add_argument("--batch_size", type=int, default=64, help="Batch size")
     training.add_argument("--train_ratio", type=float, default=0.85, help="Share of windows used for training")
@@ -156,7 +155,7 @@ def parse_args(argv=None):
                         help="Repeat the run with seeds seed, seed + 1, ... on the same data and report "
                              "the mean and standard deviation of the scores")
     parser.add_argument("--jobs", type=int, default=1, help="Number of seeds to run in parallel")
-    parser.add_argument("--log_dir", type=str, default="logs", help="Directory for training logs and weights")
+    parser.add_argument("--log_dir", type=str, default="logs", help="Directory for the trained simulators and training histories")
     parser.add_argument("--plots_dir", type=str, default="plots", help="Directory for scores, paths and plots")
 
     args = parser.parse_args(argv)
@@ -193,7 +192,8 @@ def run(args, log_dir, plots_dir, threads=None):
         return compute_scores(log_dlvs, generated)
 
     gan_options = dict(noise_dim=args.noise_dim, loss=args.loss, r1_gamma=args.r1_gamma,
-                       spectral_norm=args.spectral_norm, learning_rate=args.learning_rate)
+                       spectral_norm=args.spectral_norm, learning_rate=args.learning_rate,
+                       ema_decay=args.ema_decay, noise_df=args.noise_df)
     increment_std = np.diff(features, axis=0).std(axis=0)
     train_options = dict(epochs=args.epochs, eval_every=max(1, args.eval_every))
     if args.eval_every:
@@ -242,7 +242,9 @@ def run(args, log_dir, plots_dir, threads=None):
         generated_log_dlvs = generate_log_dlvs(model, transform, features, args.n_paths, n_steps, rng)
         generated = {'log_dlv': generated_log_dlvs,
                      'log_iv': log_implied_vols(generated_log_dlvs, strikes, maturities)}
-        prefix = os.path.join(plots_dir, re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_'))
+        slug = re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
+        MarketSimulator(model, transform, strikes, maturities, features).save(os.path.join(log_dir, slug))
+        prefix = os.path.join(plots_dir, slug)
         np.savez_compressed(f"{prefix}_paths.npz", log_dlvs=generated_log_dlvs,
                             strikes=strikes, maturities=maturities)
         for key in real:

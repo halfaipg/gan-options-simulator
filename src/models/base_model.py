@@ -42,6 +42,14 @@ class BaseGAN(ABC):
         the discriminator, or of discriminator and generator (Brock et al.,
         2018). After each update the matrices are divided by their largest
         singular value, tracked by one power-iteration step.
+    ema_decay : float
+        If positive, an exponential moving average of the generator weights
+        with this decay is kept during training and used for evaluation, model
+        selection and, after training, generation. Averaging damps the
+        oscillation of adversarial training. 0 disables it.
+    noise_df : float, optional
+        Degrees of freedom of Student-t noise; Gaussian noise (the paper's
+        choice) if None.
     n_critic : int, optional
         Discriminator updates per generator update (default 1 for 'gan', 5 for 'wgan-gp').
     learning_rate : float, optional
@@ -51,13 +59,15 @@ class BaseGAN(ABC):
     """
 
     def __init__(self, name, output_dim, noise_dim, loss='gan', gp_weight=10.0, r1_gamma=0.0,
-                 spectral_norm='none', n_critic=None, learning_rate=None, log_dir=None):
+                 spectral_norm='none', ema_decay=0.0, noise_df=None, n_critic=None, learning_rate=None, log_dir=None):
         if loss not in ('gan', 'wgan-gp'):
             raise ValueError(f"Unknown loss '{loss}', expected 'gan' or 'wgan-gp'")
         if spectral_norm not in ('none', 'discriminator', 'both'):
             raise ValueError(f"Unknown spectral_norm '{spectral_norm}', expected 'none', 'discriminator' or 'both'")
         self.name = name
         self.spectral_norm = spectral_norm
+        self.ema_decay = ema_decay
+        self.noise_df = noise_df
         self.output_dim = output_dim
         self.noise_dim = noise_dim
         self.loss = loss
@@ -66,7 +76,7 @@ class BaseGAN(ABC):
         self.n_critic = n_critic or (5 if loss == 'wgan-gp' else 1)
 
         wasserstein = loss == 'wgan-gp'
-        learning_rate = learning_rate or (1e-4 if wasserstein else 2e-4)
+        self.learning_rate = learning_rate = learning_rate or (1e-4 if wasserstein else 2e-4)
         beta_1, beta_2 = (0.0, 0.9) if wasserstein else (0.5, 0.999)
         self.generator_optimizer = tf.keras.optimizers.Adam(learning_rate, beta_1=beta_1, beta_2=beta_2)
         self.discriminator_optimizer = tf.keras.optimizers.Adam(learning_rate, beta_1=beta_1, beta_2=beta_2)
@@ -76,6 +86,8 @@ class BaseGAN(ABC):
 
         self._discriminator_sn = self._spectral_state(self.discriminator, spectral_norm != 'none')
         self._generator_sn = self._spectral_state(self.generator, spectral_norm == 'both')
+        self._ema = ([tf.Variable(w, trainable=False) for w in self.generator.trainable_variables]
+                     if ema_decay > 0 else [])
 
         self.log_dir = log_dir
         self.history = {'gen_loss': [], 'disc_loss': [], 'scores': [], 'selected_generator_step': None}
@@ -104,6 +116,24 @@ class BaseGAN(ABC):
     @abstractmethod
     def generate_paths(self, n_paths, n_steps, initial_states=None):
         """Generate ``n_paths`` paths of length ``n_steps``; returns (n_paths, n_steps, output_dim)."""
+
+    # -- noise and weight averaging ---------------------------------------------
+
+    def sample_noise(self, shape):
+        """Noise fed to the generator: standard normal, or Student-t scaled to unit variance."""
+        noise = tf.random.normal(shape)
+        if self.noise_df is None:
+            return noise
+        half = self.noise_df / 2.0
+        mixing = tf.random.gamma(shape, alpha=half, beta=half)
+        return noise / tf.sqrt(mixing) * np.sqrt((self.noise_df - 2.0) / self.noise_df)
+
+    def _swap_averaged_weights(self):
+        """Exchange the generator weights with their moving average (call twice to undo)."""
+        for weight, average in zip(self.generator.trainable_variables, self._ema):
+            current = weight.numpy()
+            weight.assign(average)
+            average.assign(current)
 
     # -- spectral normalisation -------------------------------------------------
 
@@ -168,6 +198,8 @@ class BaseGAN(ABC):
         variables = self.generator.trainable_variables
         self.generator_optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables))
         self._normalize(self._generator_sn)
+        for weight, average in zip(variables, self._ema):
+            average.assign(self.ema_decay * average + (1.0 - self.ema_decay) * weight)
         return loss
 
     # -- training -------------------------------------------------------------
@@ -214,11 +246,13 @@ class BaseGAN(ABC):
                 gen_losses.append(self._generator_step(batch))
                 self.generator_steps += 1
                 if eval_fn is not None and self.generator_steps % eval_every == 0:
+                    self._swap_averaged_weights()
                     scores = eval_fn(self)
                     self.history['scores'].append({'generator_step': self.generator_steps, **scores})
                     if selection_fn is not None and selection_fn(scores) < best_value:
                         best_value, best_step = selection_fn(scores), self.generator_steps
                         best_weights = self.generator.get_weights()
+                    self._swap_averaged_weights()
                     if verbose:
                         print(f"  step {self.generator_steps}: "
                               + ", ".join(f"{k}={v:.3f}" for k, v in scores.items()))
@@ -231,7 +265,9 @@ class BaseGAN(ABC):
                 print(f"[{self.name}] epoch {epoch + 1}/{epochs} - disc_loss: {disc_loss:.4f}, "
                       f"gen_loss: {gen_loss:.4f} - {calculate_time_difference(start_time)}")
 
-        if best_weights is not None:
+        if best_weights is None:
+            self._swap_averaged_weights()  # generate with the averaged weights
+        else:
             self.generator.set_weights(best_weights)
             self.history['selected_generator_step'] = best_step
             if verbose:
@@ -255,6 +291,25 @@ class BaseGAN(ABC):
         self.generator.load_weights(os.path.join(directory, 'generator.weights.h5'))
         self.discriminator.load_weights(os.path.join(directory, 'discriminator.weights.h5'))
         return self
+
+    def get_config(self):
+        """Constructor arguments as JSON-serialisable values; subclasses add their own."""
+        return dict(output_dim=self.output_dim, noise_dim=self.noise_dim, loss=self.loss,
+                    gp_weight=self.gp_weight, r1_gamma=self.r1_gamma, spectral_norm=self.spectral_norm,
+                    ema_decay=self.ema_decay, noise_df=self.noise_df, n_critic=self.n_critic,
+                    learning_rate=self.learning_rate)
+
+    def save(self, directory):
+        """Save the configuration and the weights, so that :meth:`load` can rebuild the model."""
+        self.save_weights(directory)
+        with open(os.path.join(directory, 'config.json'), 'w') as f:
+            json.dump(self.get_config(), f, indent=2)
+
+    @classmethod
+    def load(cls, directory):
+        """Rebuild a model saved with :meth:`save`."""
+        with open(os.path.join(directory, 'config.json')) as f:
+            return cls(**json.load(f)).load_weights(directory)
 
     def summary(self):
         """Print a summary of both networks."""

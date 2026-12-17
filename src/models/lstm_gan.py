@@ -103,13 +103,18 @@ class LSTMGAN(BaseGAN):
         x = layers.Dense(1)(x)
         return models.Model(sequence, x, name='discriminator')
 
+    def get_config(self):
+        return dict(super().get_config(), state_length=self.state_length, rollout_steps=self.rollout_steps,
+                    generator_units=self.generator_units, discriminator_units=self.discriminator_units,
+                    increment_std=self.increment_std.tolist(), residual=self.residual)
+
     def real_samples(self, batch):
         return batch
 
     def fake_samples(self, batch, training):
         sequence = batch[:, :self.state_length, :]
         for _ in range(self.rollout_steps):
-            noise = tf.random.normal([tf.shape(sequence)[0], self.noise_dim])
+            noise = self.sample_noise([tf.shape(sequence)[0], self.noise_dim])
             generated = self.generator([noise, sequence[:, -self.state_length:, :]], training=training)
             sequence = tf.concat([sequence, generated[:, None, :]], axis=1)
         return sequence
@@ -117,7 +122,7 @@ class LSTMGAN(BaseGAN):
     def _rollout(self, state, n_steps):
         outputs = tf.TensorArray(tf.float32, size=n_steps)
         for i in tf.range(n_steps):
-            noise = tf.random.normal([tf.shape(state)[0], self.noise_dim])
+            noise = self.sample_noise([tf.shape(state)[0], self.noise_dim])
             generated = self.generator([noise, state], training=False)
             outputs = outputs.write(i, generated)
             state = tf.concat([state[:, 1:, :], generated[:, None, :]], axis=1)

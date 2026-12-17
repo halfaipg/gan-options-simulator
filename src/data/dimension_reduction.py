@@ -365,3 +365,23 @@ class FeatureTransform:
     @property
     def feature_dim(self):
         return len(self.mean)
+
+    def state(self):
+        """Arrays that define the fitted transform, for saving."""
+        state = {'mean': self.mean, 'std': self.std}
+        if self.reducer:
+            state.update(pca_mean=self.reducer.pca.mean_, pca_components=self.reducer.pca.components_)
+        return state
+
+    @classmethod
+    def from_state(cls, state):
+        """Rebuild a fitted transform from :meth:`state`."""
+        compressed = 'pca_components' in state
+        transform = cls(len(state['pca_components']) if compressed else None)
+        transform.mean, transform.std = np.asarray(state['mean']), np.asarray(state['std'])
+        if compressed:
+            pca = transform.reducer.pca
+            pca.mean_, pca.components_ = np.asarray(state['pca_mean']), np.asarray(state['pca_components'])
+            pca.n_components_ = len(pca.components_)
+            transform.reducer.is_fitted = True
+        return transform

@@ -123,3 +123,28 @@ def test_qmle_learns_a_gaussian_autoregression():
     assert paths.shape == (20, 500, 2)
     np.testing.assert_allclose(paths[:, 100:].std(axis=(0, 1)), x.std(axis=0), rtol=0.25)
     np.testing.assert_allclose(np.diff(paths, axis=1).std(axis=(0, 1)), np.diff(x, axis=0).std(axis=0), rtol=0.15)
+
+
+def test_weight_averaging_is_used_after_training(series):
+    tf.keras.utils.set_random_seed(0)
+    model = LSTMGAN(4, state_length=5, noise_dim=8, generator_units=16, discriminator_units=16, ema_decay=0.5)
+    initial = [w.numpy() for w in model.generator.trainable_variables]
+    batch = tf.constant(create_time_windows(series, 6)[:16].astype(np.float32))
+    model._discriminator_step(batch)
+    model._generator_step(batch)
+    stepped = [w.numpy() for w in model.generator.trainable_variables]
+    for average, before, after in zip(model._ema, initial, stepped):
+        np.testing.assert_allclose(average.numpy(), 0.5 * before + 0.5 * after, rtol=1e-5, atol=1e-7)
+
+    model.train(dataset(create_time_windows(series, 6)), epochs=1, verbose=0)
+    raw = [average.numpy() for average in model._ema]  # after the final swap these hold the raw weights
+    assert any(not np.array_equal(w.numpy(), r) for w, r in zip(model.generator.trainable_variables, raw))
+
+
+def test_student_noise_has_unit_variance_and_heavy_tails():
+    tf.random.set_seed(0)
+    model = TCNGAN(2, receptive_field=4, noise_dim=2, hidden_units=4, noise_df=5.0)
+    noise = model.sample_noise([200000, 2]).numpy()
+    assert abs(noise.std() - 1.0) < 0.03
+    assert np.mean(noise ** 4) / np.mean(noise ** 2) ** 2 > 5.0  # 3 for a Gaussian
+    assert abs(TCNGAN(2, receptive_field=4, noise_dim=2, hidden_units=4).sample_noise([200000, 2]).numpy().std() - 1) < 0.01

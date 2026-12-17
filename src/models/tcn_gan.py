@@ -79,8 +79,11 @@ class TCNGAN(BaseGAN):
         return models.Model(inputs, logits, name='discriminator')
 
     def _sample(self, n_paths, n_steps, training=False):
-        noise = tf.random.normal([n_paths, n_steps + self.receptive_field - 1, self.noise_dim])
+        noise = self.sample_noise([n_paths, n_steps + self.receptive_field - 1, self.noise_dim])
         return self.generator(noise, training=training)
+
+    def get_config(self):
+        return dict(super().get_config(), receptive_field=self.receptive_field, hidden_units=self.hidden_units)
 
     def real_samples(self, batch):
         return batch
