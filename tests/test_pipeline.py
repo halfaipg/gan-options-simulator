@@ -17,7 +17,7 @@ def test_pipeline_over_seeds(tmp_path):
     args = parse_args(SMALL + ["--n_seeds", "2", "--log_dir", str(tmp_path / "logs"),
                                "--plots_dir", str(tmp_path / "plots")])
     summary = main(args)
-    models = ['VAR', 'qMLE', 'LSTM-GAN', 'TCN-GAN']
+    models = ['VAR', 'qMLE', 'LSTM-GAN', 'TCN-GAN', 'PCA(5) bound']
     assert list(summary.index) == [(series, model) for series in ('log_dlv', 'log_iv') for model in models]
     assert list(summary.columns.get_level_values(0).unique()) == SCORE_NAMES + EXTRA_SCORE_NAMES
     assert np.all(np.isfinite(summary.to_numpy()))

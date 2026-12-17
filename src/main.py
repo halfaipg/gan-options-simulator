@@ -254,6 +254,14 @@ def run(args, log_dir, plots_dir, threads=None):
                 create_evaluation_dashboard(results, real[key], generated[key], strikes, maturities,
                                             save_path=f"{prefix}_{key}", label=labels[key])
 
+    if transform.reducer:
+        # What the compression alone costs: the history itself, compressed and reconstructed.
+        # No model on these components can be expected to score better on the full surface.
+        reconstructed = transform.decode(features)
+        bound = {'log_dlv': reconstructed, 'log_iv': log_implied_vols(reconstructed, strikes, maturities)}
+        for key in real:
+            scores[key][f'PCA({args.n_components}) bound'] = compute_scores(real[key], bound[key])
+
     comparison = pd.concat({key: summarize_scores(value) for key, value in scores.items()},
                            names=['series', 'model'])
     comparison.to_csv(os.path.join(plots_dir, 'model_comparison.csv'))
