@@ -73,6 +73,25 @@ python -m src.grid_search --jobs 8       # grid over spectral normalisation, pen
 python run.py --help
 ```
 
+### Generating paths from a trained model
+
+Every run saves each trained model as a simulator under `logs/<timestamp>/<model>/`. To sample from one:
+
+```bash
+python -m src.generate logs/<timestamp>/lstm_gan --n_paths 100 --n_steps 250 --output paths.npz
+```
+
+```python
+from src.simulator import MarketSimulator
+
+simulator = MarketSimulator.load("logs/<timestamp>/lstm_gan")
+implied_vols = simulator.sample(n_paths=100, n_steps=250, seed=0)        # (100, 250, strikes, maturities)
+calls = simulator.sample(100, 250, quantity="call_price")                # relative to the forward
+scenarios = simulator.sample_log_dlvs(100, 20, initial_states=recent)    # start from given surfaces
+```
+
+`--quantity` / `quantity` is one of `implied_vol`, `call_price`, `dlv`, `log_dlv`. Every generated surface is free of static arbitrage, because the models generate DLVs. `initial_states` takes the last `sequence_length` historical log-DLV surfaces (flattened) to simulate forward from a given market state.
+
 Main options:
 
 *   `--train_lstm`, `--train_tcn`, `--train_var`, `--train_qmle`: models to train (all four if none is given).
@@ -82,6 +101,7 @@ Main options:
 *   `--units INT`: width of the LSTM-GAN and qMLE networks (default 64).
 *   `--tcn_receptive_field INT`: receptive field of the TCN (default 256).
 *   `--loss {gan,wgan-gp}`, `--r1_gamma FLOAT`, `--spectral_norm {none,discriminator,both}`, `--learning_rate FLOAT`: adversarial objective and regularisation.
+*   `--ema_decay FLOAT`: use a moving average of the generator weights (0 = off). `--noise_df FLOAT`: Student-t instead of Gaussian generator noise.
 *   `--epochs INT` (default 500), `--batch_size INT` (default 64), `--train_ratio FLOAT` (default 0.85, random split of windows as in the paper).
 *   `--eval_every INT`: generator updates between score evaluations (default 100; 0 disables evaluation and model selection).
 *   `--n_paths INT`, `--generate_length INT`: number and length of generated paths for the scores (default 40 paths of the length of the history).
@@ -90,7 +110,7 @@ Main options:
 
 Outputs:
 
-*   `logs/<timestamp>/<model>/`: generator and discriminator weights (`*.weights.h5`) and `history.json` with losses and training-time scores.
+*   `logs/<timestamp>/<model>/`: the trained simulator (configuration, weights, feature transform, grid) and `history.json` with losses and training-time scores.
 *   `plots/<timestamp>/model_comparison.csv`: the scores per model, for log-DLVs and log-implied volatilities (mean and standard deviation with `--n_seeds`, with the individual runs in `model_comparison_runs.csv`).
 *   `plots/<timestamp>/<model>_paths.npz`: the generated log-DLV paths, shape (paths, steps, strikes x maturities).
 *   `plots/<timestamp>/<model>_<series>_*.png`: paths, densities, kurtosis, ACF and cross-correlations, historical against generated (`--no_plots` skips them).
@@ -113,6 +133,8 @@ Tests: `python -m pytest`.
 │   ├── evaluation/        # Benchmark scores and plots
 │   ├── models/            # Shared GAN training (base_model), LSTM-GAN, TCN-GAN, qMLE, VAR
 │   ├── utils/             # Helper functions
+│   ├── simulator.py       # Trained model + transform: save, load, sample
+│   ├── generate.py        # Command line: sample paths from a saved simulator
 │   ├── grid_search.py     # Grid over regularisation settings
 │   └── main.py            # Pipeline
 ├── notebooks/demo.ipynb
